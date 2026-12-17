@@ -82,7 +82,7 @@ class Command:
 # Verbs that change something on the computer. Guide mode refuses all of these.
 ACTING_VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-    "hold_mouse", "release_mouse", "el_press", "el_type", "el_focus", "open", "draw",
+    "hold_mouse", "release_mouse", "el_press", "el_type", "el_focus", "open", "draw", "sketch",
 }
 # Verbs that only draw on the overlay or talk.
 SHOW_VERBS = {"point", "el_point", "circle", "arrow", "highlight", "clear", "say", "note", "done", "wait"}
@@ -235,6 +235,17 @@ def parse_line(line: str) -> Command | None:
         a["points"] = _draw_points(toks[1:])
         a["x1"], a["y1"] = a["points"][0]
         return cmd("draw")
+    if verb == "sketch":
+        usage = 'sketch "subject" X Y W H'
+        _need(toks, 6, usage)
+        subject = _text(toks[1]).strip()
+        if not subject:
+            raise CommandError(usage)
+        a.update(subject=subject[:60], x=_int(toks[2], "X"), y=_int(toks[3], "Y"), w=_int(toks[4], "W"),
+                 h=_int(toks[5], "H"))
+        if a["w"] < 20 or a["h"] < 20:
+            raise CommandError("sketch: the box must be at least 20x20")
+        return cmd("sketch")
     if verb == "scroll":
         _need(toks, 5, "scroll X Y DX DY")
         a.update(x=_int(toks[1], "X"), y=_int(toks[2], "Y"), dx=_int(toks[3], "DX"), dy=_int(toks[4], "DY"))
@@ -382,6 +393,8 @@ def _draw_points(toks: list[str]) -> list[tuple[int, int]]:
     if close:
         toks = toks[:-1]
     nums = [_num(x) for x in toks]
+    if len(nums) % 2 and len(nums) >= 5:
+        nums = nums[:-1]  # a reply cut off mid-number: draw what is complete
     if len(nums) < 4 or len(nums) % 2:
         raise CommandError(usage)
     pts = [(round(nums[i]), round(nums[i + 1])) for i in range(0, len(nums), 2)]

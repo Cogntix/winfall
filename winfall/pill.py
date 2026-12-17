@@ -38,6 +38,8 @@ from functools import lru_cache
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from . import art
+from .celebrate import DURATION as CELEBRATE_S
+from .celebrate import Celebration
 
 WIN = sys.platform == "win32"
 KEY_RGB = (233, 235, 240)  # Tk fallback: transparent colour of the window
@@ -423,6 +425,9 @@ class _NativeOrb(threading.Thread):
         self.cap_hwnd = 0
         self.ready = threading.Event()
         self._cap_key = None
+        self.fx_hwnd = 0
+        self._fx: Celebration | None = None
+        self._fx_shown = False
         self._drag = None
         self._tracking = False
         self.visible = True
@@ -522,14 +527,18 @@ class _NativeOrb(threading.Thread):
             raise OSError("RegisterClassExW failed")
         ex = 0x00080000 | 0x00000008 | 0x00000080 | 0x08000000  # LAYERED | TOPMOST | TOOLWINDOW | NOACTIVATE
         A = self.view.A
+        # the celebration window: click-through, made first so the orb stays above it
+        self.fx_hwnd = u.CreateWindowExW(ex | 0x20, self.cls, "WinFall celebration", 0x80000000, self.x, self.y,
+                                         10, 10, None, None, hinst, None)
         self.hwnd = u.CreateWindowExW(ex, self.cls, "WinFall", 0x80000000, self.x, self.y, A, A,
                                       None, None, hinst, None)
         self.cap_hwnd = u.CreateWindowExW(ex | 0x20, self.cls, "WinFall caption", 0x80000000, self.x, self.y, 10, 10,
                                           None, None, hinst, None)  # caption: click-through (TRANSPARENT)
         if not self.hwnd:
             raise OSError("CreateWindowExW failed")
-        for h in (self.hwnd, self.cap_hwnd):
-            u.SetWindowDisplayAffinity(h, 0x11)  # not in screenshots (the model never sees the orb)
+        for h in (self.hwnd, self.cap_hwnd, self.fx_hwnd):
+            if h:
+                u.SetWindowDisplayAffinity(h, 0x11)  # not in screenshots (the model never sees the orb)
         self.hand = wc.hCursor
         self.screen_dc = u.GetDC(None)
         self.mem_dc = g.CreateCompatibleDC(self.screen_dc)
@@ -597,7 +606,8 @@ class _NativeOrb(threading.Thread):
     def _draw(self, force: bool = False) -> None:
         bar, now = self.bar, time.monotonic()
         bar._expire(now)
-        active = bar.state not in ("idle", "muted") or now - self.view.changed_at < 1.1 or bar.hover
+        celebrating = bar.celebrate_at and now - bar.celebrate_at < CELEBRATE_S
+        active = bar.state not in ("idle", "muted") or now - self.view.changed_at < 1.1 or bar.hover or celebrating
         interval = 1 / 30 if active else 1 / 15
         if not force and now - self._last_draw < interval:
             return
@@ -606,6 +616,7 @@ class _NativeOrb(threading.Thread):
             return
         lvl = bar.level() if bar.state == "listening" else 0.0
         try:
+            self._celebrate(now)
             im = self.view.render(bar.state, lvl, now, bar.hover)
             self._blit(self.hwnd, im, self.x, self.y)
             self._caption(bar.caption(now))
@@ -616,6 +627,37 @@ class _NativeOrb(threading.Thread):
             for h in (self.hwnd, self.cap_hwnd if self._cap_key else 0):
                 if h:
                     self.u.SetWindowPos(h, self.W.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)  # TOPMOST
+
+    def _celebrate(self, now: float) -> None:
+        """Confetti around the orb when a task is done (its own click-through window)."""
+        bar = self.bar
+        if not self.fx_hwnd:
+            return
+        t = now - bar.celebrate_at if bar.celebrate_at else -1.0
+        if t < 0 or t >= CELEBRATE_S:
+            if self._fx_shown:
+                self.u.ShowWindow(self.fx_hwnd, 0)
+                self._fx_shown = False
+            self._fx = None
+            return
+        if self._fx is None or self._fx_started != bar.celebrate_at:
+            self._fx = Celebration(self.view.s, self.view.R)
+            self._fx_started = bar.celebrate_at
+        fx = self._fx
+        im = fx.frame(t)
+        if im is None:
+            return
+        x = round(self.x + self.view.c - fx.cx)
+        y = round(self.y + self.view.c - fx.cy)
+        self._blit(self.fx_hwnd, im, x, y)
+        if not self._fx_shown:
+            self.u.ShowWindow(self.fx_hwnd, 4)  # SW_SHOWNOACTIVATE
+            flags = 0x0001 | 0x0002 | 0x0010
+            self.u.SetWindowPos(self.fx_hwnd, self.W.HWND(-1), 0, 0, 0, 0, flags)
+            self.u.SetWindowPos(self.hwnd, self.W.HWND(-1), 0, 0, 0, 0, flags)  # the orb on top of it
+            self._fx_shown = True
+
+    _fx_started = 0.0
 
     def _caption(self, text: str) -> None:
         u = self.u
@@ -685,8 +727,13 @@ class _NativeOrb(threading.Thread):
                 self.visible = False
                 u.ShowWindow(self.hwnd, 0)
                 u.ShowWindow(self.cap_hwnd, 0)
+                if self.fx_hwnd:
+                    u.ShowWindow(self.fx_hwnd, 0)
+                    self._fx_shown = False
                 self._cap_key = None
             elif code == 9:
+                if self.fx_hwnd:
+                    u.DestroyWindow(self.fx_hwnd)
                 u.DestroyWindow(self.cap_hwnd)
                 u.DestroyWindow(self.hwnd)
             return 0
@@ -823,6 +870,7 @@ class PillBar:
         self.visible = True
         self.hover = False
         self.show_caption_until = 0.0
+        self.celebrate_at = 0.0
         self._q: queue.SimpleQueue = queue.SimpleQueue()
         self._lock = threading.Lock()
         mon = self._main_monitor()
@@ -939,6 +987,12 @@ class PillBar:
             self.fallback = fallback
             if state in ("done", "error") and text:
                 self.show_caption_until = time.monotonic() + max(4.0, hold)
+        if self.native:
+            self.native.post(1)
+
+    def celebrate(self) -> None:
+        """Confetti, rings and stars around the orb for a few seconds: the task is done."""
+        self.celebrate_at = time.monotonic()
         if self.native:
             self.native.post(1)
 

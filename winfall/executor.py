@@ -67,12 +67,19 @@ class WinInput:
     def release_all(self):
         self.w.release_all()
 
+    def abort(self, on: bool) -> None:
+        (self.w.ABORT.set if on else self.w.ABORT.clear)()
+
 
 class RecordingInput:
     """Records what would be sent. Used in tests."""
 
     def __init__(self) -> None:
         self.events: list[tuple] = []
+        self.aborted = False
+
+    def abort(self, on: bool) -> None:  # not an input event: kept out of the record
+        self.aborted = on
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -91,6 +98,8 @@ class Executor:
         self.elements = elements
         self.held_keys: set[str] = set()
         self.mouse_held: str | None = None
+        self.stopped = False
+        self.sketcher = None  # subject -> strokes; set by the app (library first, then the model)
 
     def run(self, cmd: Command, frame: Frame, mode: str) -> str:
         """Run one command. Returns a short result line for the model's history."""
@@ -121,6 +130,8 @@ class Executor:
             pts = [sp(x, y) for x, y in a["points"]]  # clamped to the screen
             inp.stroke(pts)
             return f"{pre}drew a stroke through {len(pts)} points"
+        if v == "sketch":
+            return self._sketch(a, frame, inp, pre)
         if v == "scroll":
             s = frame.scale()
             inp.scroll(*sp(a["x"], a["y"]), round(a["dx"] * s), round(a["dy"] * s))
@@ -174,6 +185,41 @@ class Executor:
                     return f"focused #{a['el']} and typed {len(a['text'])} characters"
             return self.elements.focus(a["el"])
         raise ValueError(f"cannot run {v}")
+
+    def sketch_strokes(self, subject: str, box: tuple[int, int, int, int]) -> list[list[tuple[int, int]]] | None:
+        """Pen strokes (screenshot pixels) for a picture of `subject` in `box`: the built-in
+        drawing when there is one, else a sketch from the model (when the app set one up)."""
+        from . import sketches
+
+        pts = sketches.strokes(subject, *box)
+        if pts is None and self.sketcher is not None:
+            try:
+                grid = self.sketcher(subject)
+            except Exception:  # noqa: BLE001 - no sketch: the caller falls back to drawing by hand
+                grid = None
+            if grid:
+                pts = sketches.fit(sketches.expand(grid), *box)
+        return pts
+
+    def _sketch(self, a: dict, frame: Frame, inp, pre: str) -> str:
+        box = (a["x"], a["y"], a["w"], a["h"])
+        strokes = self.sketch_strokes(a["subject"], box)
+        if not strokes:
+            raise ValueError(f"no drawing of {a['subject']!r} is available; draw it with draw lines instead")
+        for n, s in enumerate(strokes, 1):
+            if self.stopped:
+                return f"stopped after {n - 1} of {len(strokes)} strokes"
+            inp.stroke([frame.to_screen(x, y) for x, y in s])
+        return f"{pre}drew {a['subject']} with {len(strokes)} strokes"
+
+    def abort(self, on: bool = True) -> None:
+        """Stop (or re-arm) live input immediately, even in the middle of a stroke."""
+        self.stopped = on
+        if self.live is not None and hasattr(self.live, "abort"):
+            try:
+                self.live.abort(on)
+            except Exception:  # noqa: BLE001
+                pass
 
     def release_all(self) -> None:
         if self.live is not None:

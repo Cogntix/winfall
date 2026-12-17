@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 import time
 from ctypes import wintypes
 
@@ -17,6 +18,20 @@ if sys.platform != "win32":  # pragma: no cover - imported only on Windows
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+# Set by "stop" (voice, Esc twice, the orb, taking the mouse): every mouse and keyboard
+# loop below checks it, so a long pen stroke or a long text stops mid-way, at once.
+ABORT = threading.Event()
+
+
+class Aborted(RuntimeError):
+    pass
+
+
+def _check() -> None:
+    if ABORT.is_set():
+        raise Aborted("stopped")
+
 
 OUR_TAG = 0x0F4F1A11
 ULONG_PTR = ctypes.c_size_t
@@ -155,6 +170,7 @@ def glide_to(x: int, y: int, duration: float = 0.12, steps: int = 10) -> None:
     """Move like a hand, so apps see hover states on the way."""
     sx, sy = cursor_pos()
     for k in range(1, steps + 1):
+        _check()
         t = k / steps
         e = t * t * (3 - 2 * t)
         move_to(round(sx + (x - sx) * e), round(sy + (y - sy) * e))
@@ -204,6 +220,7 @@ def stroke(points: list[tuple[int, int]], button: str = "left") -> None:
         time.sleep(0.03)
         px, py = points[0]
         for x, y in points[1:]:
+            _check()
             n = max(1, int(((x - px) ** 2 + (y - py) ** 2) ** 0.5 // 6))
             for k in range(1, n + 1):
                 move_to(round(px + (x - px) * k / n), round(py + (y - py) * k / n))
@@ -279,9 +296,11 @@ def type_text(text: str) -> None:
                 unit = int.from_bytes(data[k : k + 2], "little")
                 batch += [_key_input(0, False, scan=unit, unicode=True), _key_input(0, True, scan=unit, unicode=True)]
         if len(batch) >= 64:
+            _check()
             _send(batch)
             batch = []
             time.sleep(0.01)
+    _check()
     _send(batch)
 
 

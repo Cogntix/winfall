@@ -222,6 +222,11 @@ class Opener:
                 return "would open Chrome in your profile"
             return chrome.launch("", self.chrome_profile)  # skips "Who's using Chrome?"
         hit = self.resolve_app(t)
+        if not hit and t.lower() in ("paint", "ms paint", "mspaint", "microsoft paint"):
+            if dry_run:
+                return "would open Paint"
+            subprocess.Popen(["cmd", "/c", "start", "", "mspaint"], creationflags=CREATE_NO_WINDOW)
+            return "opened Paint"
         if not hit:
             raise FileNotFoundError(f"no app called {t!r}; try its name as shown in the Start menu")
         name, how = hit

@@ -45,8 +45,21 @@ def split_wake(text: str, wake: str = "WinFall") -> tuple[bool, str]:
     return False, text.strip()
 
 
+_STOP_ANY = re.compile(r"\b(stop|stopp?ed|cancel|abort|halt|enough|never ?mind|freeze)\b", re.I)
+_NOT_STOP = re.compile(r"\b(don'?t|do not|never|bus|stops|stopwatch|non-?stop|without)\b", re.I)
+
+
 def is_stop(text: str) -> bool:
-    return bool(STOP.search(text.strip()))
+    """"stop", "please stop", "okay stop it", "WinFall stop now", "cancel that", "that's enough"...
+    A short sentence with a stop word stops WinFall; "don't stop" and longer sentences
+    that merely mention stopping do not."""
+    t = text.strip()
+    if STOP.search(t):
+        return True
+    words = _TOKEN.findall(t)
+    if not words or len(words) > 6:
+        return False
+    return bool(_STOP_ANY.search(t)) and not _NOT_STOP.search(t)
 
 
 def yes_no(text: str) -> bool | None:
@@ -64,7 +77,8 @@ COMMAND_VERBS = (
     "create|make|delete|remove|save|copy|paste|cut|select|undo|redo|zoom|switch|start|launch|run|turn|"
     "set|change|move|drag|minimize|maximize|refresh|reload|print|download|upload|install|check|read|tell|"
     "explain|help|draft|compose|fill|add|book|call|navigate|visit|browse|translate|summarize|mute|unmute|"
-    "increase|decrease|lower|raise|put|press|hit|enter|log|sign|take|share|rename|sort|open up|pull up|bring up"
+    "increase|decrease|lower|raise|put|press|hit|enter|log|sign|take|share|rename|sort|open up|pull up|bring up|"
+    "draw|sketch|paint|doodle|colou?r|design"
 )
 _COMMAND = re.compile(rf"^\W*(?:(?:please|can you|could you|would you|will you|i want you to|i need you to|"
                       rf"let's|now|ok|okay|hey)\s+)*(?:{COMMAND_VERBS})\b", re.I)

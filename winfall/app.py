@@ -14,7 +14,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import net, uia
+from . import drawjob, net, sketches, uia
 from .addressing import is_stop, quick_intent, split_wake, yes_no
 from .agent import Agent, Env, Result
 from .capture import Capturer
@@ -588,10 +588,19 @@ class App:
             self.post(self.overlay.hide_now)  # your pointer only: remove WinFall's
 
     def stop_task(self, reason: str = "Stopped") -> None:
-        if self.agent and self.busy:
+        if not self.busy:
+            return
+        if self.agent:
             self.agent.stop(reason)
-            if self.card:
-                self.card.cancel()
+        else:
+            self._stop_early = reason  # the task is still starting: it stops the moment it's ready
+            if self.executor:
+                self.executor.abort(True)
+        if self.executor:
+            self.executor.release_all()
+        if self.card:
+            self.card.cancel()
+        self.pills.set("error", reason, hold=3.0, fallback="idle" if self.listening_on else "muted")
 
     # ---- tasks --------------------------------------------------------------------
     def ask(self, text: str, cursor: tuple[int, int] | None = None, from_voice: bool = False) -> None:
@@ -619,6 +628,7 @@ class App:
                     pass
         self.busy = True
         self._early: list[str] = []
+        self._stop_early = ""
         threading.Thread(target=self._work, args=(text, cursor, mode), daemon=True, name="winfall-task").start()
 
     def _work(self, text: str, cursor: tuple[int, int], mode: str) -> None:
@@ -654,13 +664,27 @@ class App:
                 self.agent = agent
                 while self._early:
                     agent.add_instruction(self._early.pop(0))
+                if getattr(self, "_stop_early", ""):
+                    raise _StoppedEarly(self._stop_early)
                 if self.hooks and mode == "drive":
                     agent.on_confirm_wait = lambda waiting: self.hooks.disarm() if waiting else self.hooks.arm()
                     self.hooks.arm()
+                if provider is not None:
+                    ex.sketcher = self._sketcher(provider, agent)
+                job = drawjob.match(text) if (not lines and mode == "drive" and live is not None) else None
                 if lines:
                     result = agent.run_lines(lines, mode)
+                elif job:
+                    try:
+                        result = drawjob.run(agent, *job)
+                    except drawjob.Fallback as f:
+                        agent._log(kind="drawjob_fallback", why=str(f))
+                        result = agent.run(text, mode, hint=f"The quick Paint drawing didn't finish ({f}). "
+                                                             "Continue from what is on the screen.")
                 else:
                     result = agent.run(text, mode)
+        except _StoppedEarly as e:
+            result = Result(False, str(e) or "Stopped")
         except ProviderError as e:
             result = Result(False, str(e))
         except Exception as e:  # noqa: BLE001
@@ -672,6 +696,39 @@ class App:
                 self.executor.release_all()
             self.post(lambda: self._finished(result))
 
+    def _sketcher(self, provider, agent):
+        """subject -> line sketch on the 100-grid, from your model; kept on disk for next time."""
+        import json
+        import re
+
+        from .config import data_dir
+
+        def sketch(subject: str):
+            name = sketches.canonical(subject) or subject.lower()
+            slug = re.sub(r"[^a-z0-9]+", "-", name)[:40].strip("-") or "sketch"
+            path = data_dir() / "sketches" / f"{slug}.json"
+            try:
+                return [tuple(x) for x in json.loads(path.read_text(encoding="utf-8"))]
+            except Exception:  # noqa: BLE001
+                pass
+            self.ui.status("thinking", f"Planning the drawing of {name}\u2026")
+            out = ""
+            for piece in provider.stream(sketches.SKETCH_PROMPT, f"Draw: {name}", None, agent.redirect,
+                                         max_tokens=3000):
+                out += piece
+            grid = sketches.parse_grid(out)
+            if len(grid) < 3:
+                return None
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(grid), encoding="utf-8")
+            except OSError:
+                pass
+            self.ui.status("working")
+            return grid
+
+        return sketch
+
     def _finished(self, result: Result) -> None:
         leftover = self.agent.pending() if self.agent else []
         self.busy = False
@@ -681,6 +738,8 @@ class App:
             self.set_state("done", result.summary)
             self.panel.add_step(result.summary, "sum")
             self.pills.set("done", result.summary, hold=min(14.0, 4 + len(result.summary) / 12), fallback=fallback)
+            if self.s.celebrate:  # confetti around the orb: the task is done
+                self.pills.celebrate()
         else:
             paused = result.summary.startswith(("Paused", "Stopped"))
             self.set_state("paused" if paused else "error", result.summary[:80])
@@ -711,6 +770,10 @@ class App:
 
     def run(self) -> None:
         self.root.mainloop()
+
+
+class _StoppedEarly(Exception):
+    pass
 
 
 class _NoModel:

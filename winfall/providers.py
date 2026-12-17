@@ -37,12 +37,24 @@ OPENAI_COMPATIBLE = {
 KEYLESS = {"ollama", "lmstudio", "openai-compatible", "fake"}
 VENDORS = sorted([*OPENAI_COMPATIBLE, "anthropic", "gemini", "fake"])
 
-TIMEOUT = httpx.Timeout(60.0, connect=10.0)
-MAX_TOKENS = 1024
+TIMEOUT = httpx.Timeout(120.0, connect=15.0)
+# Room for a whole turn of drawing strokes. 1024 (0.7) cut long turns short, and reasoning
+# models spent all of it thinking, so they answered with nothing ("the model stopped answering").
+MAX_TOKENS = 4096
+RETRIES = 3  # tries per request when the network or the provider has a hiccup
+RETRY_WAIT = (1.0, 3.0, 6.0)
+_REASONING_OPENAI = re.compile(r"^(o\d|gpt-[5-9])", re.I)
 
 
 class ProviderError(RuntimeError):
-    pass
+    def __init__(self, msg: str, status: int = 0, retryable: bool = False) -> None:
+        super().__init__(msg)
+        self.status = status
+        self.retryable = retryable
+
+
+_RETRY_EXC = (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError,
+              httpx.WriteError)
 
 
 def scrub(text: str) -> str:
@@ -52,13 +64,77 @@ def scrub(text: str) -> str:
 
 class Provider:
     name = "base"
+    lean = False  # set after the provider refused the reasoning settings: send plain requests
 
-    def stream(self, system: str, user: str, image_b64: str | None, cancel: threading.Event) -> Iterator[str]:
+    def _stream(self, system: str, user: str, image_b64: str | None, cancel: threading.Event,
+                max_tokens: int) -> Iterator[str]:
         raise NotImplementedError
+
+    def stream(self, system: str, user: str, image_b64: str | None, cancel: threading.Event,
+               max_tokens: int = MAX_TOKENS) -> Iterator[str]:
+        """Stream the reply. A failure before the first word (timeout, dropped connection,
+        rate limit, overloaded server) is retried a few times with a short pause, so one
+        hiccup no longer ends the task with "the model is not responding"."""
+        last: Exception | None = None
+        for attempt in range(RETRIES):
+            if cancel.is_set():
+                return
+            got = False
+            try:
+                for piece in self._stream(system, user, image_b64, cancel, max_tokens):
+                    got = True
+                    yield piece
+                return
+            except ProviderError as e:
+                if got:
+                    raise
+                if e.status == 400 and not self.lean and re.search(r"reason|think|effort|budget", str(e), re.I):
+                    self.lean = True  # this model doesn't take the reasoning settings: plain request
+                    last = e
+                    continue
+                if not e.retryable:
+                    raise
+                last = e
+            except _RETRY_EXC as e:
+                if got:
+                    raise
+                last = e
+            if attempt + 1 < RETRIES and cancel.wait(RETRY_WAIT[attempt]):
+                return
+        if isinstance(last, ProviderError):
+            raise last
+        if isinstance(last, httpx.TimeoutException):
+            raise ProviderError(f"{self.name}: the model did not answer in time ({RETRIES} tries). "
+                                "Check your internet connection, or pick a faster model in Settings.")
+        raise ProviderError(f"{self.name}: could not reach the model ({type(last).__name__}). "
+                            "Check your internet connection.")
 
 
 def _iter_sse(resp: httpx.Response, cancel: threading.Event) -> Iterator[str]:
-    """Yield the data payload of each server-sent event."""
+    """Yield the data payload of each server-sent event. "Stop" closes the connection at
+    once, even while the model is still thinking and has sent nothing yet."""
+    done = threading.Event()
+
+    def watch():
+        while not done.is_set():
+            if cancel.wait(0.05):
+                try:
+                    resp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+
+    threading.Thread(target=watch, daemon=True, name="winfall-cancel").start()
+    try:
+        yield from _sse_lines(resp, cancel)
+    except (httpx.StreamClosed, httpx.ReadError, httpx.RemoteProtocolError):
+        if not cancel.is_set():
+            raise
+    finally:
+        done.set()
+
+
+def _sse_lines(resp: httpx.Response, cancel: threading.Event) -> Iterator[str]:
     for line in resp.iter_lines():
         if cancel.is_set():
             return
@@ -75,9 +151,12 @@ def _raise_for(resp: httpx.Response, vendor: str) -> None:
         body = resp.read().decode("utf-8", "replace")[:500]
     except Exception:
         body = ""
+    code = resp.status_code
     hint = {401: "the API key was refused", 403: "access denied", 404: "model not found",
-            429: "rate limited or out of credit"}.get(resp.status_code, "request failed")
-    raise ProviderError(scrub(f"{vendor}: {hint} (HTTP {resp.status_code}) {body}"))
+            429: "rate limited or out of credit"}.get(code, "the provider is busy" if code >= 500 else "request failed")
+    credit = code == 429 and re.search(r"credit|quota|billing|insufficient", body, re.I)
+    raise ProviderError(scrub(f"{vendor}: {hint} (HTTP {code}) {body}"), status=code,
+                        retryable=(code in (408, 409, 425, 429) and not credit) or code >= 500)
 
 
 class OpenAICompatible(Provider):
@@ -92,7 +171,7 @@ class OpenAICompatible(Provider):
         if not self.key and vendor not in KEYLESS:
             raise ProviderError(f"no API key for {vendor}: add it in Settings or set the environment variable")
 
-    def stream(self, system, user, image_b64, cancel):
+    def _stream(self, system, user, image_b64, cancel, max_tokens):
         content: list | str
         if image_b64:
             content = [
@@ -108,10 +187,14 @@ class OpenAICompatible(Provider):
             "temperature": 0.2,
         }
         if self.vendor == "openai":
-            body["max_completion_tokens"] = MAX_TOKENS
+            body["max_completion_tokens"] = max_tokens
             body.pop("temperature")  # some OpenAI reasoning models reject it
+            if _REASONING_OPENAI.match(self.model) and not self.lean:
+                body["reasoning_effort"] = "low"  # think briefly: each step must start fast
         else:
-            body["max_tokens"] = MAX_TOKENS
+            body["max_tokens"] = max_tokens
+            if self.vendor == "openrouter" and not self.lean:
+                body["reasoning"] = {"effort": "low", "exclude": True}  # ignored by models that don't reason
         headers = {"Content-Type": "application/json"}
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
@@ -126,7 +209,9 @@ class OpenAICompatible(Provider):
                 except ValueError:
                     continue
                 if "error" in obj:
-                    raise ProviderError(scrub(f"{self.vendor}: {obj['error']}"))
+                    err = str(obj["error"])
+                    raise ProviderError(scrub(f"{self.vendor}: {err}"),
+                                        retryable=bool(re.search(r"overload|timeout|unavailable|rate", err, re.I)))
                 for ch in obj.get("choices") or []:
                     piece = (ch.get("delta") or {}).get("content")
                     if piece:
@@ -143,14 +228,14 @@ class Anthropic(Provider):
         if not self.key:
             raise ProviderError("no API key for anthropic: add it in Settings or set ANTHROPIC_API_KEY")
 
-    def stream(self, system, user, image_b64, cancel):
+    def _stream(self, system, user, image_b64, cancel, max_tokens):
         content: list = []
         if image_b64:
             content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": image_b64}})
         content.append({"type": "text", "text": user})
         body = {
             "model": self.model,
-            "max_tokens": MAX_TOKENS,
+            "max_tokens": max_tokens,
             "stream": True,
             # The instructions are the same every step: cache them so each step starts faster.
             "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
@@ -169,7 +254,9 @@ class Anthropic(Provider):
                 if t == "content_block_delta" and obj.get("delta", {}).get("type") == "text_delta":
                     yield obj["delta"]["text"]
                 elif t == "error":
-                    raise ProviderError(scrub(f"anthropic: {obj.get('error')}"))
+                    err = str(obj.get("error"))
+                    raise ProviderError(scrub(f"anthropic: {err}"),
+                                        retryable=bool(re.search(r"overload|api_error|timeout", err, re.I)))
 
 
 class Gemini(Provider):
@@ -180,15 +267,19 @@ class Gemini(Provider):
         if not self.key:
             raise ProviderError("no API key for gemini: add it in Settings or set GEMINI_API_KEY")
 
-    def stream(self, system, user, image_b64, cancel):
+    def _stream(self, system, user, image_b64, cancel, max_tokens):
         parts: list = [{"text": user}]
         if image_b64:
             parts.append({"inline_data": {"mime_type": "image/jpeg", "data": image_b64}})
         body = {
             "system_instruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": MAX_TOKENS},
+            # thinking counts against maxOutputTokens on Gemini: leave room for both
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": max_tokens * 2},
         }
+        think = None if self.lean else _gemini_thinking(self.model)
+        if think:
+            body["generationConfig"]["thinkingConfig"] = think
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self.key, "Content-Type": "application/json"}
         client = net.client()
@@ -205,6 +296,16 @@ class Gemini(Provider):
                             yield p["text"]
 
 
+def _gemini_thinking(model: str) -> dict | None:
+    """Keep Gemini's thinking short so each step starts quickly."""
+    m = model.lower()
+    if "gemini-3" in m:
+        return {"thinkingLevel": "low"}
+    if "2.5" in m:
+        return {"thinkingBudget": 128 if "pro" in m else 0}
+    return None
+
+
 class Fake(Provider):
     """Scripted planner: no key, no network. Shows the companion flying around
     the screen and finishes in two turns."""
@@ -213,7 +314,7 @@ class Fake(Provider):
         self.name = f"fake:{script}"
         self.turn = 0
 
-    def stream(self, system, user, image_b64, cancel):
+    def stream(self, system, user, image_b64, cancel, max_tokens=MAX_TOKENS):
         m = re.search(r"Screenshot attached: (\d+)x(\d+)", user)
         w, h = (int(m.group(1)), int(m.group(2))) if m else (1280, 720)
         self.turn += 1

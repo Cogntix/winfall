@@ -67,6 +67,7 @@ class Settings:
     confirm_timeout_s: int = 30
     max_turns: int = 300  # model round-trips per task
     max_lines_per_turn: int = 60  # drawing needs many short strokes
+    celebrate: bool = True  # confetti around the orb when a task is done
     use_ui_automation: bool = True
     max_frame_width: int = 1024  # smaller screenshots = faster steps
     fast_steps: bool = True  # a quick model of your provider for routine steps

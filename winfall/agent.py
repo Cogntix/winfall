@@ -116,6 +116,9 @@ class Agent:
             self.stop_reason = reason
             self.stop_event.set()
             self.redirect.set()
+        abort = getattr(self.ex, "abort", None)
+        if abort:
+            abort(True)  # the mouse and keyboard stop mid-stroke, right now
 
     def add_instruction(self, text: str) -> None:
         """A new instruction while working (from voice or the WinFall window). The current
@@ -272,6 +275,8 @@ class Agent:
         try:
             result = self.ex.run(cmd, frame, mode)
         except Exception as e:  # noqa: BLE001 - every failure goes back to the model
+            if self.stop_event.is_set():
+                return None  # "stop" cut this action short on purpose
             msg = str(e) or type(e).__name__
             history.append(f"{line}  -> failed: {msg}")
             self.ui.step(f"{_describe(cmd)} failed: {msg}", "fail")
@@ -285,9 +290,16 @@ class Agent:
         return None
 
     # ---- a whole task -------------------------------------------------------------------
-    def run_lines(self, lines: list[str], mode: str) -> Result:
-        """Run fixed lines (instant commands) through the same gate and mode."""
+    def _arm(self) -> None:
         self.stop_event.clear()
+        self.stop_reason = ""
+        abort = getattr(self.ex, "abort", None)
+        if abort:
+            abort(False)
+
+    def run_lines(self, lines: list[str], mode: str, done: str = "Done") -> Result:
+        """Run fixed lines (instant commands, built-in drawings) through the same gate and mode."""
+        self._arm()
         frame = self.env.grab()
         history: list[str] = []
         actions: list[str] = []
@@ -297,14 +309,15 @@ class Agent:
             r = self.run_line(ln, frame, mode, history, actions)
             if r == "declined":
                 return Result(False, "You declined", 0, actions)
+        if self.stop_event.is_set():
+            return Result(False, self.stop_reason or "Stopped", 0, actions)
         failed = [h for h in history if "-> refused" in h or "-> failed" in h or "-> rejected" in h]
         if failed:
             return Result(False, failed[-1].split("-> ", 1)[1], 0, actions)
-        return Result(True, "Done", 0, actions)
+        return Result(True, done, 0, actions)
 
-    def run(self, task: str, mode: str) -> Result:
-        self.stop_event.clear()
-        self.stop_reason = ""
+    def run(self, task: str, mode: str, hint: str = "") -> Result:
+        self._arm()
         history: list[str] = []
         notes: list[str] = []
         actions: list[str] = []
@@ -329,6 +342,8 @@ class Agent:
                 chrome_label = prof.label if prof else ""
         except Exception:  # noqa: BLE001
             pass
+        if hint:
+            history.append(f"note: {hint}")
         self._log(kind="task", task=task, mode=mode, provider=self.provider.name,
                   fast=self.fast.name if self.fast else "")
 
@@ -425,9 +440,19 @@ class Agent:
                 return Result(False, "Stopped: you declined a step", turn, actions)
             if not turn_lines:
                 empty_turns += 1
-                history.append("(your last reply had no valid command lines; reply with commands only)")
-                if empty_turns >= 2:
-                    return Result(False, "I couldn't finish: the model stopped answering. Over to you.", turn, actions)
+                self._log(kind="empty", turn=turn, model=model.name)
+                if empty_turns == 1:
+                    history.append("(your last reply was empty. Reply now with command lines only, starting with "
+                                   "the single next command.)")
+                else:
+                    history.append("(your reply was empty again. Write ONE command line now, or done \"I couldn't "
+                                   "...\" if you can't continue.)")
+                    trouble = True
+                if empty_turns >= 3:
+                    return Result(False, "The model sent back empty replies 3 times. Try again, or pick another "
+                                         "model in Settings > Model (a vision model such as Claude Sonnet or "
+                                         "Gemini Flash).", turn, actions)
+                self.ui.status("thinking", "The model was quiet, asking again\u2026")
                 continue
             empty_turns = 0
             # A turn that only talks (say / note) is the model asking you something or

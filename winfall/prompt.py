@@ -13,6 +13,7 @@ double X Y
 drag X1 Y1 X2 Y2
 draw X1 Y1 X2 Y2 X3 Y3 ... [close]   (one pen stroke through the points; close returns to the start)
 draw line X1 Y1 X2 Y2 | draw rect X Y W H | draw circle CX CY R | draw ellipse X Y W H | draw arc CX CY R START END
+sketch "subject" X Y W H  (draws a whole picture of the subject, e.g. sketch "elephant", fitted into the box, in one go)
 scroll X Y DX DY          (DY > 0 scrolls down by about DY pixels)
 type "text"               (types into the focused field; \\n for a new line)
 press KEY[+KEY]           (e.g. press ctrl+l, press enter, press ctrl+shift+t, press win)
@@ -46,6 +47,8 @@ How to work:
   Where: if the user names a place (a Google Doc, Paint, Whiteboard, a canvas on screen), use it. If not, use the drawing canvas or app already in front; if there is none, open "Paint".
   Google Docs: open "https://docs.new" (or use the open doc), then Insert > Drawing > + New. In the drawing window open the Line menu (the line icon's arrow) and pick Scribble, then draw; pick Scribble again before every stroke (it switches off after each one). Finish with "Save and close".
   Google Drawings: same Line > Scribble tool. Paint: click the Brushes or Pencil tool first, pick a colour, then draw. Whiteboard and other canvases: pick the pen first.
+  Fastest: once the pen or pencil is picked, write ONE sketch line with the subject and the white canvas area as the box (leave a margin), e.g. sketch "elephant" 300 220 700 480. It works for any subject in apps where the pen stays selected (Paint, Whiteboard, most canvases). Then add details or colour with draw lines if asked.
+  In Google Docs and Google Drawings (Scribble switches off after each stroke) use draw lines instead.
   Draw with the draw command: each line is one pen stroke (draw circle, draw rect, draw ellipse, draw arc, draw line, or draw with your own list of points for curves and outlines, 10 to 40 pixels apart). Plan the picture first: size it to fill most of the canvas, then draw it part by part, big shapes first, then details. Change colour between parts if the app makes it easy.
   After drawing, check the screenshot; fix what is off, then finish with done.
 - Never draw a signature or initials for the user.

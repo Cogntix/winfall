@@ -1288,10 +1288,11 @@ class SettingsWindow(ctk.CTkToplevel):
         self.hotkey.insert(0, self.s.talk_hotkey)
 
     def _page_safety(self):
-        self._h("Safety", "Esc twice always stops WinFall, whatever you choose here.")
+        self._h("Safety", "Saying \"stop\", Esc twice or moving the mouse always stops WinFall, whatever you choose here.")
         self._switch("confirmations", "Ask before risky steps",
                      "Sending, deleting, paying, closing windows and typing passwords wait for your OK.")
         self._switch("start_with_windows", "Start with Windows", "Opens WinFall when you sign in, ready to listen.")
+        self._switch("celebrate", "Celebrate finished tasks", "A short confetti burst around the WinFall button.")
         self._switch("use_ui_automation", "Read app controls",
                      "Uses Windows UI Automation to press buttons reliably. Password values are never read.")
         from . import chrome
