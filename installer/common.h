@@ -19,7 +19,7 @@
 #include <stdio.h>
 
 #define APP_NAME L"WinFall"
-#define APP_VERSION L"0.7.0"
+#define APP_VERSION L"1.0.0"
 #define APP_PUBLISHER L"Cogntix LLC"
 #define MUTEX_NAME L"Local\\WinFall.SingleInstance"
 #define UNINSTALL_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WinFall"
